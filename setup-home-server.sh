@@ -29,7 +29,7 @@ next() { STEP=$((STEP + 1)); say "$*"; }
 wait_for_internet() {
   local secs="$1" i
   for ((i = 0; i < secs; i += 5)); do
-    if curl -4 -fsS --max-time 5 -o /dev/null http://archive.ubuntu.com/ubuntu/; then return 0; fi
+    if curl -4 -fsS --max-time 5 -o /dev/null http://mirrors.edge.kernel.org/ubuntu/; then return 0; fi
     sleep 5
   done
   return 1
@@ -57,8 +57,24 @@ sudo -v
 
 # ---------------------------------------------------------------- 1
 next "Home Wi-Fi and network fixes"
-# Force IPv4: during install, Ubuntu's mirrors timed out over IPv6 on the home network.
-echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4 >/dev/null
+# Force IPv4, retry and time out sooner: Ubuntu's own download servers kept timing
+# out on the home network, so apt also uses the kernel.org mirror (same packages).
+sudo tee /etc/apt/apt.conf.d/99force-ipv4 >/dev/null <<'EOF'
+Acquire::ForceIPv4 "true";
+Acquire::Retries "5";
+Acquire::http::Timeout "30";
+Acquire::https::Timeout "30";
+EOF
+MIRROR=http://mirrors.edge.kernel.org/ubuntu
+for src in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do
+  [ -f "$src" ] || continue
+  if grep -Eq 'https?://([a-z]+\.)?(archive|security)\.ubuntu\.com/ubuntu' "$src"; then
+    sudo mkdir -p /var/backups/apt-sources
+    [ -f "/var/backups/apt-sources/$(basename "$src")" ] || sudo cp -a "$src" /var/backups/apt-sources/
+    sudo sed -i -E "s#https?://([a-z]+\.)?(archive|security)\.ubuntu\.com/ubuntu/?#$MIRROR/#g" "$src"
+  fi
+done
+ok "apt now downloads from mirrors.edge.kernel.org, with retries (original list kept in /var/backups/apt-sources)"
 sudo tee /etc/sysctl.d/99-disable-ipv6.conf >/dev/null <<'EOF'
 net.ipv6.conf.all.disable_ipv6 = 1
 net.ipv6.conf.default.disable_ipv6 = 1
