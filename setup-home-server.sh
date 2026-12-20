@@ -29,7 +29,9 @@ next() { STEP=$((STEP + 1)); say "$*"; }
 wait_for_internet() {
   local secs="$1" i
   for ((i = 0; i < secs; i += 5)); do
-    if curl -4 -fsS --max-time 5 -o /dev/null http://mirrors.edge.kernel.org/ubuntu/; then return 0; fi
+    for url in https://github.com http://connectivitycheck.gstatic.com/generate_204 http://archive.ubuntu.com/ubuntu/; do
+      if curl -4 -s --max-time 5 -o /dev/null "$url"; then return 0; fi
+    done
     sleep 5
   done
   return 1
@@ -57,24 +59,14 @@ sudo -v
 
 # ---------------------------------------------------------------- 1
 next "Home Wi-Fi and network fixes"
-# Force IPv4, retry and time out sooner: Ubuntu's own download servers kept timing
-# out on the home network, so apt also uses the kernel.org mirror (same packages).
+# Force IPv4, retry and time out sooner. The download mirror itself is picked
+# further down, by testing which one is fastest on this connection.
 sudo tee /etc/apt/apt.conf.d/99force-ipv4 >/dev/null <<'EOF'
 Acquire::ForceIPv4 "true";
 Acquire::Retries "5";
 Acquire::http::Timeout "30";
 Acquire::https::Timeout "30";
 EOF
-MIRROR=http://mirrors.edge.kernel.org/ubuntu
-for src in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do
-  [ -f "$src" ] || continue
-  if grep -Eq 'https?://([a-z]+\.)?(archive|security)\.ubuntu\.com/ubuntu' "$src"; then
-    sudo mkdir -p /var/backups/apt-sources
-    [ -f "/var/backups/apt-sources/$(basename "$src")" ] || sudo cp -a "$src" /var/backups/apt-sources/
-    sudo sed -i -E "s#https?://([a-z]+\.)?(archive|security)\.ubuntu\.com/ubuntu/?#$MIRROR/#g" "$src"
-  fi
-done
-ok "apt now downloads from mirrors.edge.kernel.org, with retries (original list kept in /var/backups/apt-sources)"
 sudo tee /etc/sysctl.d/99-disable-ipv6.conf >/dev/null <<'EOF'
 net.ipv6.conf.all.disable_ipv6 = 1
 net.ipv6.conf.default.disable_ipv6 = 1
@@ -149,6 +141,35 @@ os.chmod(target, 0o600)
   fi
 fi
 wait_for_internet 30 || die "This laptop isn't online. Connect it and run the script again."
+
+# Pick the fastest Ubuntu mirror on this connection: each one gets 8 seconds to
+# send a 200 KB piece of the same file, and the quickest wins.
+info "Testing Ubuntu download mirrors (about 30 seconds)..."
+BEST="" BEST_SPEED=0
+for m in http://in.archive.ubuntu.com/ubuntu https://mirror.nitc.ac.in/ubuntu \
+         http://archive.ubuntu.com/ubuntu http://mirrors.edge.kernel.org/ubuntu; do
+  result="$(curl -4 -s -o /dev/null -r 0-199999 --connect-timeout 4 --max-time 8 \
+           -w '%{http_code} %{speed_download}' "$m/dists/resolute/InRelease" || true)"
+  code="${result%% *}"; speed="${result#* }"; speed="${speed%%.*}"
+  case "$code" in 200|206) ;; *) speed=0 ;; esac
+  case "$speed" in ''|*[!0-9]*) speed=0 ;; esac
+  info "  $m: $((speed / 1024)) KB/s"
+  if [ "$speed" -gt "$BEST_SPEED" ]; then BEST="$m"; BEST_SPEED="$speed"; fi
+done
+if [ -z "$BEST" ]; then
+  die "No Ubuntu mirror answered on this connection. Try the phone hotspot and run the script again."
+fi
+sudo mkdir -p /var/backups/apt-sources
+for src in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do
+  [ -f "$src" ] || continue
+  [ -f "/var/backups/apt-sources/$(basename "$src")" ] || sudo cp -a "$src" /var/backups/apt-sources/
+  if [ "$(basename "$src")" = ubuntu.sources ]; then
+    sudo sed -i -E "s#^URIs:.*#URIs: $BEST/#" "$src"
+  else
+    sudo sed -i -E "s#^(deb(-src)?( \[[^]]*\])? )https?://[^ ]+/ubuntu/?( )#\1$BEST/\4#" "$src"
+  fi
+done
+ok "apt downloads from $BEST ($((BEST_SPEED / 1024)) KB/s), with retries (original list kept in /var/backups/apt-sources)"
 
 # ---------------------------------------------------------------- 2
 next "Updating Ubuntu and installing basic tools"
